@@ -164,10 +164,12 @@ class AsyncProrootsClient:
     # --- Server / Agents / Models ---
 
     async def get_config(self) -> ServerConfig:
+        """Fetch server configuration from ``GET /api/config``."""
         data = await self._request("GET", "/api/config")
         return ServerConfig.from_dict(data)
 
     async def check_contract(self) -> ServerConfig:
+        """Verify the server implements ``API_CONTRACT == 1`` and return its config."""
         cfg = await self.get_config()
         if cfg.api_contract != API_CONTRACT:
             raise ProrootsError(
@@ -176,20 +178,25 @@ class AsyncProrootsClient:
         return cfg
 
     async def get_version(self) -> dict[str, Any]:
+        """Probe unauthenticated server version via ``GET /api/public/version``."""
         return await self._request("GET", "/api/public/version")
 
     async def list_models(self) -> list[dict[str, Any]]:
+        """List configured models available to the workspace picker."""
         return await self._request("GET", "/api/models") or []
 
     async def list_agents(self) -> list[Agent]:
+        """List all configured agents via ``GET /api/agents``."""
         data = await self._request("GET", "/api/agents") or []
         return [Agent.from_dict(a) for a in data]
 
     async def get_agent(self, agent_id: str) -> Agent:
+        """Fetch a single agent definition by ID."""
         seg = _escape_segment(agent_id)
         return Agent.from_dict(await self._request("GET", f"/api/agents/{seg}"))
 
     async def create_agent_yaml(self, agent_id: str, yaml_content: str | bytes) -> Agent:
+        """Register or update an agent from raw YAML via ``POST /api/agents``."""
         qs = f"?{urlencode({'id': agent_id})}" if agent_id else ""
         data = await self._request(
             "POST",
@@ -200,10 +207,12 @@ class AsyncProrootsClient:
         return Agent.from_dict(data)
 
     async def delete_agent(self, agent_id: str) -> None:
+        """Delete an agent definition by ID."""
         seg = _escape_segment(agent_id)
         await self._request("DELETE", f"/api/agents/{seg}")
 
     async def reload_agents(self) -> dict[str, Any]:
+        """Hot-reload agent YAML definitions from disk."""
         return await self._request("POST", "/api/agents/reload")
 
     # --- Conversations ---
@@ -259,9 +268,17 @@ class AsyncProrootsClient:
         await self._request("PATCH", f"/api/conversations/{seg}/tool-mode", json_body={"tool_mode": mode})
 
     async def set_conversation_reasoning_effort(self, conversation_id: str, effort: str) -> None:
+        """Set model reasoning effort (e.g. ``'low'``, ``'medium'``, ``'high'``)."""
         seg = _escape_segment(conversation_id)
         await self._request(
             "PATCH", f"/api/conversations/{seg}/reasoning-effort", json_body={"reasoning_effort": effort}
+        )
+
+    async def set_conversation_run_mode(self, conversation_id: str, run_mode: str) -> None:
+        """Set per-thread execution isolation: ``''`` (default), ``'sandbox'``, or ``'full'``."""
+        seg = _escape_segment(conversation_id)
+        await self._request(
+            "PATCH", f"/api/conversations/{seg}/run-mode", json_body={"run_mode": run_mode}
         )
 
     async def compact_conversation(self, conversation_id: str) -> dict[str, Any]:
@@ -334,17 +351,20 @@ class AsyncProrootsClient:
     async def declare_client_tools(
         self, conversation_id: str, tools: list[ClientToolDef | dict[str, Any]]
     ) -> None:
+        """Register conversation-scoped client tools executed in this Python process."""
         seg = _escape_segment(conversation_id)
         encoded = [t.to_dict() if isinstance(t, ClientToolDef) else t for t in tools]
         await self._request("POST", f"/api/conversations/{seg}/client-tools", json_body={"tools": encoded})
 
     async def clear_client_tools(self, conversation_id: str) -> None:
+        """Unregister all client tools previously declared for a conversation."""
         seg = _escape_segment(conversation_id)
         await self._request("DELETE", f"/api/conversations/{seg}/client-tools")
 
     async def resolve_client_tool(
         self, run_id: str, request_id: str, output: str = "", error: str = ""
     ) -> None:
+        """Submit the output or error of a ``client_tool_request`` back to the run."""
         seg = _escape_segment(run_id)
         await self._request(
             "POST",
@@ -428,6 +448,7 @@ class AsyncProrootsClient:
         on_question: QuestionHandler | None = None,
         on_event: EventHandler | None = None,
     ) -> TurnResult:
+        """Send a user message, stream WebSocket events, dispatch callbacks, and return the final ``TurnResult``."""
         run_id = await self.send_message(
             conversation_id, agent_id, content, attachment_ids=attachment_ids
         )
@@ -581,6 +602,7 @@ class AsyncProrootsClient:
     async def trigger_automation_webhook(
         self, automation_id: str, payload: Any, *, webhook_secret: str = ""
     ) -> AutomationRun:
+        """Fire ``POST /api/hooks/automation/{id}``, signing JSON with ``X-Proroots-Signature`` when ``webhook_secret`` is set."""
         seg = _escape_segment(automation_id)
         raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         headers = {"Content-Type": "application/json"}
@@ -591,6 +613,7 @@ class AsyncProrootsClient:
         return AutomationRun.from_dict(data)
 
     async def stream_automation_run(self, run_id: str) -> AsyncIterator[AutomationEvent]:
+        """Yield live SSE ``AutomationEvent`` updates from ``GET /api/automation-runs/{id}/events`` until ``run_finished``."""
         _check_transport_security(self.base_url, self.auth_token)
         seg = _escape_segment(run_id)
         path = f"/api/automation-runs/{seg}/events"

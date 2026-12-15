@@ -1,14 +1,44 @@
 # Proroots Python SDK (`proroots`)
 
-Thin, MIT-licensed Python SDK (async-first + sync wrapper) for building agentic workflows on top of a running [Proroots](https://github.com/threatwinds/proroots) server (API contract `1`).
+[![CI](https://github.com/threatwinds/proroots-sdk-python/actions/workflows/ci.yml/badge.svg)](https://github.com/threatwinds/proroots-sdk-python/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-## Install
+Thin, MIT-licensed Python SDK (async-first `AsyncProrootsClient` + synchronous `ProrootsClient` wrapper) for building agentic workflows on top of a running [Proroots](https://github.com/threatwinds/proroots) server (`API_CONTRACT = 1`).
+
+`proroots` handles the runtime (LLM routing, memory/recall, Docker sandboxing, browser/shell/LSP tools, vaults, policy enforcement, persistence); this SDK lets your Python code orchestrate conversations, expose native Python functions as agent tools, stream live WebSocket/SSE events, and trigger multi-step automations.
+
+## Installation
+
+Requires Python `3.10+`.
+
+Install directly from GitHub (`v0.1.1`):
 
 ```bash
-pip install proroots
+pip install "git+https://github.com/threatwinds/proroots-sdk-python.git@v0.1.1"
+# or with uv:
+uv pip install "git+https://github.com/threatwinds/proroots-sdk-python.git@v0.1.1"
 ```
 
-## Quickstart: Agentic Workflow with Native Python Client Tools
+*(Once published to PyPI: `pip install proroots`.)*
+
+## Configuration & Transport Security
+
+Both `AsyncProrootsClient()` and `ProrootsClient()` read defaults from environment variables when constructor arguments are omitted:
+
+| Parameter | Environment Variable | Default | Notes |
+|---|---|---|---|
+| `base_url` | `PROROOTS_URL` | `http://127.0.0.1:8080` | Trailing slash stripped automatically |
+| `auth_token` | `PROROOTS_AUTH_TOKEN`, then `PROROOTS_API_KEY` | *(empty)* | Sent as `Authorization: Bearer <token>` on HTTP, WebSocket, and SSE |
+| `timeout` | — | `30.0` (seconds) | Default HTTP call timeout |
+| `upload_timeout` | — | `300.0` (seconds) | Multipart attachment upload timeout |
+
+**Built-in safety defaults:**
+- Refuses to transmit bearer tokens over cleartext `http://` to any non-loopback host (use `https://` for remote servers).
+- Disables automatic HTTP redirects (`follow_redirects=False`) so credentials cannot leak across origins.
+- Validates and escapes URL path segments (rejecting `/`, `\`, `..`, control chars).
+
+## Quickstart (Async)
 
 ```python
 import asyncio
@@ -44,14 +74,120 @@ async def main() -> None:
                     "lookup_customer": lambda args: f'{{"id": "{args["customer_id"]}", "plan": "enterprise"}}',
                 },
                 on_approval=lambda ev: ApprovalDecision(allowed=True, scope="site"),
+                on_question=lambda ev: "Keep the update concise (3 bullets max).",
+                on_event=lambda ev: print(ev.content, end="", flush=True)
+                if ev.type == "model_chunk"
+                else None,
             )
-            print(turn.text)
+            print(f"\n[{turn.status} — {turn.total_tokens} tokens]")
         finally:
             await client.clear_client_tools(conv.id)
 
 
 asyncio.run(main())
 ```
+
+## Quickstart (Synchronous Scripts)
+
+For CLI tools or notebooks that don't manage an event loop, use `ProrootsClient`:
+
+```python
+from proroots import ProrootsClient
+
+client = ProrootsClient()
+cfg = client.check_contract()
+conv = client.create_conversation(title="Quick Script")
+turn = client.run_turn(conv.id, cfg.default_agent, "Summarize the current git status.")
+print(turn.text)
+```
+
+## Runnable Examples
+
+All examples in `examples/` are syntax-checked in CI across Python 3.10, 3.12, and 3.13:
+
+| Example | What it demonstrates | Run command |
+|---|---|---|
+| [01_streaming_chat.py](examples/01_streaming_chat.py) | Contract check, attachment upload, live streaming of `thinking_chunk`, `model_chunk`, and tool calls | `python examples/01_streaming_chat.py` |
+| [02_client_tools_and_approvals.py](examples/02_client_tools_and_approvals.py) | Sync + async native Python client tools, policy-based scoped approvals, and `on_question` | `python examples/02_client_tools_and_approvals.py` |
+| [03_fork_parallel_branches.py](examples/03_fork_parallel_branches.py) | Branching a git-backed conversation (`fork_conversation`) into parallel `asyncio.gather` runs | `WORKSPACE_CWD=/path/to/repo python examples/03_fork_parallel_branches.py` |
+| [04_automations_webhook_sse.py](examples/04_automations_webhook_sse.py) | HMAC-SHA256 webhook trigger (`trigger_automation_webhook`), live SSE stream, and approval gate | `AUTOMATION_ID=my-flow python examples/04_automations_webhook_sse.py` |
+| [05_recall_and_team_channels.py](examples/05_recall_and_team_channels.py) | Cross-session `search_recall`, listing teammates/channels, and posting to a channel | `python examples/05_recall_and_team_channels.py` |
+| [06_sync_client.py](examples/06_sync_client.py) | Synchronous `ProrootsClient` wrapper for simple scripts and cron jobs | `python examples/06_sync_client.py` |
+
+## API Reference
+
+### Config, Models & Agents
+- `check_contract()` / `get_config()` / `get_version()` / `list_models()`
+- `list_agents()` / `get_agent(agent_id)` / `create_agent_yaml(agent_id, yaml_content)` / `delete_agent(agent_id)` / `reload_agents()`
+
+### Conversations & Workspace Control
+- `create_conversation(title="", cwd="")` / `get_conversation(id)` / `list_conversations(cwd="", cursor="")` / `delete_conversation(id)`
+- `set_conversation_title(id, title)` / `set_conversation_cwd(id, cwd)`
+- `set_conversation_tool_mode(id, mode)` — `"auto"` or `"ask"`
+- `set_conversation_reasoning_effort(id, effort)` — e.g. `"low"`, `"medium"`, `"high"`
+- `set_conversation_run_mode(id, run_mode)` — `""` (workspace default), `"sandbox"`, or `"full"`
+- `compact_conversation(id)` / `undo_conversation(id)` / `redo_conversation(id)` / `fork_conversation(id)`
+- `upload_attachment(conv_id, filename, data, mime_type="application/octet-stream")` / `send_message(conv_id, agent_id, content, attachment_ids=None)`
+- `list_commands(conversation_id="")` / `run_slash_command(conv_id, name, argument="")`
+
+### Client-Contributed Tools
+- `declare_client_tools(conv_id, tools)` — register JSON-Schema tools for a conversation.
+- `resolve_client_tool(run_id, request_id, output="", error="")` — manual resolution when using `stream_run` directly (`run_turn` handles this automatically).
+- `clear_client_tools(conv_id)` — clean up declared tools when done.
+
+### Runs, Approvals & Streaming
+- `run_turn(conv_id, agent_id, content, *, attachment_ids, tool_handlers, on_approval, on_question, on_event)` — all callbacks accept either plain or `async def` functions.
+- `run_agent(agent_id, prompt, conversation_id="")` / `stream_run(run_id)` / `get_run(run_id)` / `list_runs()` / `get_run_events(run_id)` / `cancel_run(run_id)`
+- `approve_tool_call(run_id, approval_id, allowed, scope="")` — `scope` is `""`, `"site"`, or `"session"`.
+- `answer_question(run_id, question_id, answer)`
+
+### `RunEvent.type` Values
+
+| Event Type | Meaning / Key Fields |
+|---|---|
+| `run_started` | Run began (`run_id`, `agent`) |
+| `model_chunk` | Streamed assistant text delta (`content`) |
+| `thinking_chunk` | Streamed reasoning delta (`content`) |
+| `tool_call` | Tool invocation started (`tool`, `tool_call_id`, `input`) |
+| `tool_result` | Tool finished (`tool`, `tool_call_id`, `output`) |
+| `approval_request` | Waiting for `approve_tool_call` (`approval_id`, `tool`, `input`) |
+| `approval_granted` / `approval_denied` | Approval resolved (`approval_id`, `tool`) |
+| `question_request` | Waiting for `answer_question` (`question_id`, `content`, `input`) |
+| `question_answered` | Question resolved (`question_id`) |
+| `client_tool_request` | Waiting for `resolve_client_tool` (`approval_id` = request ID, `tool`, `input`) |
+| `delegate_started` / `delegate_completed` / `delegate_failed` | Sub-agent delegation lifecycle (`delegation_id`, `agent`) |
+| `run_completed` | Terminal success (`prompt_tokens`, `completion_tokens`, `total_tokens`, `duration_ms`) |
+| `run_failed` | Terminal failure or cancellation (`error`, `duration_ms`) |
+
+### Automations, Recall & Team Channels
+- `list_automations` / `get_automation` / `create_automation` / `update_automation` / `delete_automation` / `publish_automation`
+- `run_automation(id, *, inputs, dry_run, use_draft)` / `list_automation_runs` / `get_automation_run`
+- `cancel_automation_run` / `approve_automation_run(run_id, note="")` / `reject_automation_run(run_id, note="")`
+- `trigger_automation_webhook(id, payload, *, webhook_secret="")` — signs JSON body with `X-Proroots-Signature: sha256=<hex>`.
+- `stream_automation_run(run_id)` — async iterator of `AutomationEvent` over SSE until `run_finished`.
+- `search_recall(query, limit=0)` / `list_team()` / `list_channels()` / `send_channel_message(channel_id, content)`
+
+### Error Handling
+
+```python
+from proroots import ProrootsAPIError, ProrootsNotFoundError
+
+try:
+    await client.get_conversation("missing-id")
+except ProrootsNotFoundError:
+    print("Conversation does not exist (404)")
+except ProrootsAPIError as exc:
+    print(f"HTTP {exc.status_code} on {exc.method} {exc.path}: {exc.body}")
+```
+
+## Related Repositories
+
+| Repository | Description |
+|---|---|
+| [threatwinds/proroots](https://github.com/threatwinds/proroots) | Proroots self-hosted agent runtime + ACP IDE bridge ([docs/acp.md](https://github.com/threatwinds/proroots/blob/main/docs/acp.md)) |
+| [threatwinds/proroots-sdk-go](https://github.com/threatwinds/proroots-sdk-go) | Go SDK (`github.com/threatwinds/proroots-sdk-go`) |
+| [threatwinds/proroots-sdk-rust](https://github.com/threatwinds/proroots-sdk-rust) | Rust SDK (`proroots`) |
+| [threatwinds/proroots-sdk-ts](https://github.com/threatwinds/proroots-sdk-ts) | TypeScript / Node.js SDK (`@threatwinds/proroots`) |
 
 ## License
 
