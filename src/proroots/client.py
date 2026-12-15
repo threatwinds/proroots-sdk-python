@@ -7,13 +7,14 @@ import inspect
 import ipaddress
 import json
 import os
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any
 from urllib.parse import quote, urlencode, urlparse, urlunparse
 
 import httpx
 import websockets
 
+from .tools import BoundTool, schema_for, tool_from_callable, validate_structured
 from .types import (
     Agent,
     ApprovalDecision,
@@ -22,6 +23,7 @@ from .types import (
     AutomationRunDetail,
     ClientToolDef,
     Conversation,
+    HookDecision,
     ProrootsAPIError,
     ProrootsError,
     ProrootsNotFoundError,
@@ -37,6 +39,7 @@ DEFAULT_BASE_URL = "http://127.0.0.1:8080"
 ToolHandler = Callable[[dict[str, Any]], str | Awaitable[str]]
 ApprovalHandler = Callable[[RunEvent], ApprovalDecision | bool | Awaitable[ApprovalDecision | bool]]
 QuestionHandler = Callable[[RunEvent], str | Awaitable[str]]
+HookHandler = Callable[[RunEvent], HookDecision | Awaitable[HookDecision]]
 EventHandler = Callable[[RunEvent], Any]
 
 
@@ -304,11 +307,33 @@ class AsyncProrootsClient:
         content: str,
         *,
         attachment_ids: list[str] | None = None,
+        output_schema: dict[str, Any] | type[Any] | None = None,
+        system_prompt: str = "",
+        model_ref: str = "",
+        allowed_tools: Sequence[str] | None = None,
+        max_turns: int = 0,
+        max_cost_usd: float = 0.0,
+        client_hooks: Sequence[str] | None = None,
     ) -> str:
+        """Append a user message and start an agent run, returning ``run_id``."""
         seg = _escape_segment(conversation_id)
         body: dict[str, Any] = {"agent_id": agent_id, "content": content}
         if attachment_ids:
             body["attachment_ids"] = list(attachment_ids)
+        if output_schema is not None:
+            body["output_schema"] = schema_for(output_schema)
+        if system_prompt:
+            body["system_prompt"] = system_prompt
+        if model_ref:
+            body["model_ref"] = model_ref
+        if allowed_tools is not None:
+            body["allowed_tools"] = list(allowed_tools)
+        if max_turns > 0:
+            body["max_turns"] = int(max_turns)
+        if max_cost_usd > 0:
+            body["max_cost_usd"] = float(max_cost_usd)
+        if client_hooks:
+            body["client_hooks"] = list(client_hooks)
         data = await self._request("POST", f"/api/conversations/{seg}/messages", json_body=body)
         run_id = str((data or {}).get("run_id") or "")
         if not run_id:
@@ -370,6 +395,17 @@ class AsyncProrootsClient:
             "POST",
             f"/api/runs/{seg}/client-tool-result",
             json_body={"request_id": request_id, "output": output, "error": error},
+        )
+
+    async def resolve_client_hook(
+        self, run_id: str, hook_id: str, decision: HookDecision
+    ) -> None:
+        """Submit a ``pre_tool_use`` or ``post_tool_use`` hook decision via ``POST /api/runs/{id}/hook-result``."""
+        seg = _escape_segment(run_id)
+        await self._request(
+            "POST",
+            f"/api/runs/{seg}/hook-result",
+            json_body=decision.to_payload(hook_id),
         )
 
     # --- Runs & Live WebSocket Streaming ---
@@ -443,84 +479,140 @@ class AsyncProrootsClient:
         content: str,
         *,
         attachment_ids: list[str] | None = None,
+        tools: Sequence[BoundTool | Callable[..., Any]] | None = None,
         tool_handlers: Mapping[str, ToolHandler] | None = None,
+        output_schema: dict[str, Any] | type[Any] | None = None,
+        system_prompt: str = "",
+        model_ref: str = "",
+        allowed_tools: Sequence[str] | None = None,
+        max_turns: int = 0,
+        max_cost_usd: float = 0.0,
+        on_pre_tool_use: HookHandler | None = None,
+        on_post_tool_use: HookHandler | None = None,
         on_approval: ApprovalHandler | None = None,
         on_question: QuestionHandler | None = None,
         on_event: EventHandler | None = None,
     ) -> TurnResult:
         """Send a user message, stream WebSocket events, dispatch callbacks, and return the final ``TurnResult``."""
-        run_id = await self.send_message(
-            conversation_id, agent_id, content, attachment_ids=attachment_ids
-        )
-        res = TurnResult(run_id=run_id, status="cancelled")
-        text_parts: list[str] = []
-        think_parts: list[str] = []
-        tasks: list[asyncio.Task[Any]] = []
-        handlers = dict(tool_handlers or {})
+        handlers: dict[str, ToolHandler] = dict(tool_handlers or {})
+        declared_auto = False
+        if tools:
+            bound_tools = [tool_from_callable(t) for t in tools]
+            await self.declare_client_tools(conversation_id, [bt.definition for bt in bound_tools])
+            declared_auto = True
+            for bt in bound_tools:
+                handlers[bt.definition.name] = bt.handler
 
-        async def _handle_tool(ev: RunEvent) -> None:
-            fn = handlers.get(ev.tool)
-            if fn is None:
-                await self.resolve_client_tool(
-                    run_id, ev.approval_id, error=f"no client tool handler registered for {ev.tool!r}"
-                )
-                return
-            try:
-                args = ev.input if isinstance(ev.input, dict) else {}
-                out = await _maybe_await(fn(args))
-                await self.resolve_client_tool(run_id, ev.approval_id, output=str(out))
-            except Exception as exc:
-                await self.resolve_client_tool(run_id, ev.approval_id, error=str(exc))
-
-        async def _handle_approval(ev: RunEvent) -> None:
-            decision = ApprovalDecision(allowed=False)
-            if on_approval is not None:
-                raw_dec = await _maybe_await(on_approval(ev))
-                if isinstance(raw_dec, ApprovalDecision):
-                    decision = raw_dec
-                else:
-                    decision = ApprovalDecision(allowed=bool(raw_dec))
-            await self.approve_tool_call(
-                run_id, ev.approval_id, decision.allowed, scope=decision.scope
-            )
-
-        async def _handle_question(ev: RunEvent) -> None:
-            ans = ""
-            if on_question is not None:
-                ans = str(await _maybe_await(on_question(ev)))
-            await self.answer_question(run_id, ev.question_id, ans)
+        client_hooks: list[str] = []
+        if on_pre_tool_use is not None:
+            client_hooks.append("pre_tool_use")
+        if on_post_tool_use is not None:
+            client_hooks.append("post_tool_use")
 
         try:
-            async for ev in self.stream_run(run_id):
-                res.events.append(ev)
-                if on_event is not None:
-                    await _maybe_await(on_event(ev))
-                if ev.type == "model_chunk":
-                    text_parts.append(ev.content)
-                elif ev.type == "thinking_chunk":
-                    think_parts.append(ev.content)
-                elif ev.type == "client_tool_request":
-                    tasks.append(asyncio.create_task(_handle_tool(ev)))
-                elif ev.type == "approval_request":
-                    tasks.append(asyncio.create_task(_handle_approval(ev)))
-                elif ev.type == "question_request":
-                    tasks.append(asyncio.create_task(_handle_question(ev)))
-                elif ev.type == "run_completed":
-                    res.status = "completed"
-                    res.prompt_tokens = ev.prompt_tokens
-                    res.completion_tokens = ev.completion_tokens
-                    res.total_tokens = ev.total_tokens
-                    res.duration_ms = ev.duration_ms
-                elif ev.type == "run_failed":
-                    res.status = "failed"
-                    res.error = ev.error
-        finally:
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+            run_id = await self.send_message(
+                conversation_id,
+                agent_id,
+                content,
+                attachment_ids=attachment_ids,
+                output_schema=output_schema,
+                system_prompt=system_prompt,
+                model_ref=model_ref,
+                allowed_tools=allowed_tools,
+                max_turns=max_turns,
+                max_cost_usd=max_cost_usd,
+                client_hooks=client_hooks or None,
+            )
+            res = TurnResult(run_id=run_id, status="cancelled")
+            text_parts: list[str] = []
+            think_parts: list[str] = []
+            tasks: list[asyncio.Task[Any]] = []
 
-        res.text = "".join(text_parts)
-        res.thinking = "".join(think_parts)
-        return res
+            async def _handle_tool(ev: RunEvent) -> None:
+                fn = handlers.get(ev.tool)
+                if fn is None:
+                    await self.resolve_client_tool(
+                        run_id, ev.approval_id, error=f"no client tool handler registered for {ev.tool!r}"
+                    )
+                    return
+                try:
+                    args = ev.input if isinstance(ev.input, dict) else {}
+                    out = await _maybe_await(fn(args))
+                    await self.resolve_client_tool(run_id, ev.approval_id, output=str(out))
+                except Exception as exc:
+                    await self.resolve_client_tool(run_id, ev.approval_id, error=str(exc))
+
+            async def _handle_hook(ev: RunEvent) -> None:
+                dec = HookDecision.allow()
+                try:
+                    if ev.hook_event == "pre_tool_use" and on_pre_tool_use is not None:
+                        dec = await _maybe_await(on_pre_tool_use(ev))
+                    elif ev.hook_event == "post_tool_use" and on_post_tool_use is not None:
+                        dec = await _maybe_await(on_post_tool_use(ev))
+                except Exception as exc:
+                    dec = HookDecision.deny(str(exc))
+                await self.resolve_client_hook(run_id, ev.hook_id, dec)
+
+            async def _handle_approval(ev: RunEvent) -> None:
+                decision = ApprovalDecision(allowed=False)
+                if on_approval is not None:
+                    raw_dec = await _maybe_await(on_approval(ev))
+                    if isinstance(raw_dec, ApprovalDecision):
+                        decision = raw_dec
+                    else:
+                        decision = ApprovalDecision(allowed=bool(raw_dec))
+                await self.approve_tool_call(
+                    run_id, ev.approval_id, decision.allowed, scope=decision.scope
+                )
+
+            async def _handle_question(ev: RunEvent) -> None:
+                ans = ""
+                if on_question is not None:
+                    ans = str(await _maybe_await(on_question(ev)))
+                await self.answer_question(run_id, ev.question_id, ans)
+
+            try:
+                async for ev in self.stream_run(run_id):
+                    res.events.append(ev)
+                    if on_event is not None:
+                        await _maybe_await(on_event(ev))
+                    if ev.type == "model_chunk":
+                        text_parts.append(ev.content)
+                    elif ev.type == "thinking_chunk":
+                        think_parts.append(ev.content)
+                    elif ev.type == "client_tool_request":
+                        tasks.append(asyncio.create_task(_handle_tool(ev)))
+                    elif ev.type == "hook_request":
+                        tasks.append(asyncio.create_task(_handle_hook(ev)))
+                    elif ev.type == "approval_request":
+                        tasks.append(asyncio.create_task(_handle_approval(ev)))
+                    elif ev.type == "question_request":
+                        tasks.append(asyncio.create_task(_handle_question(ev)))
+                    elif ev.type == "run_completed":
+                        res.status = "completed"
+                        res.prompt_tokens = ev.prompt_tokens
+                        res.completion_tokens = ev.completion_tokens
+                        res.total_tokens = ev.total_tokens
+                        res.cost_usd = ev.cost_usd
+                        res.turns = ev.turns
+                        res.structured_output = validate_structured(ev.structured_output, output_schema)
+                        res.duration_ms = ev.duration_ms
+                    elif ev.type == "run_failed":
+                        res.status = "failed"
+                        res.error = ev.error
+            finally:
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+
+            res.text = "".join(text_parts)
+            res.thinking = "".join(think_parts)
+            return res
+        finally:
+            if declared_auto:
+                try:
+                    await self.clear_client_tools(conversation_id)
+                except Exception:
+                    pass
 
     # --- Automations & Webhooks ---
 

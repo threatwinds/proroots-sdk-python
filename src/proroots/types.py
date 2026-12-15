@@ -146,10 +146,15 @@ class RunEvent:
     output: str = ""
     approval_id: str = ""
     question_id: str = ""
+    hook_id: str = ""
+    hook_event: str = ""
     message_id: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    cost_usd: float = 0.0
+    turns: int = 0
+    structured_output: Any = None
     error: str = ""
     duration_ms: int = 0
 
@@ -168,10 +173,15 @@ class RunEvent:
             output=str(data.get("output") or ""),
             approval_id=str(data.get("approval_id") or ""),
             question_id=str(data.get("question_id") or ""),
+            hook_id=str(data.get("hook_id") or ""),
+            hook_event=str(data.get("hook_event") or ""),
             message_id=int(data.get("message_id") or 0),
             prompt_tokens=int(data.get("prompt_tokens") or 0),
             completion_tokens=int(data.get("completion_tokens") or 0),
             total_tokens=int(data.get("total_tokens") or 0),
+            cost_usd=float(data.get("cost_usd") or 0.0),
+            turns=int(data.get("turns") or 0),
+            structured_output=data.get("structured_output"),
             error=str(data.get("error") or ""),
             duration_ms=int(data.get("duration_ms") or 0),
         )
@@ -213,15 +223,64 @@ class ApprovalDecision:
 
 
 @dataclass(slots=True)
+class HookDecision:
+    """Decision returned by a ``pre_tool_use`` or ``post_tool_use`` hook callback."""
+
+    action: str = "allow"
+    reason: str = ""
+    updated_input: dict[str, Any] | None = None
+    updated_output: str | None = None
+    inject_context: str = ""
+
+    @classmethod
+    def allow(cls, *, inject_context: str = "") -> HookDecision:
+        return cls(action="allow", inject_context=inject_context)
+
+    @classmethod
+    def deny(cls, reason: str = "") -> HookDecision:
+        return cls(action="deny", reason=reason)
+
+    @classmethod
+    def modify(
+        cls,
+        *,
+        updated_input: dict[str, Any] | None = None,
+        updated_output: str | None = None,
+        inject_context: str = "",
+    ) -> HookDecision:
+        return cls(
+            action="modify",
+            updated_input=updated_input,
+            updated_output=updated_output,
+            inject_context=inject_context,
+        )
+
+    def to_payload(self, hook_id: str) -> dict[str, Any]:
+        payload: dict[str, Any] = {"hook_id": hook_id, "action": self.action or "allow"}
+        if self.reason:
+            payload["reason"] = self.reason
+        if self.updated_input is not None:
+            payload["updated_input"] = self.updated_input
+        if self.updated_output is not None:
+            payload["updated_output"] = self.updated_output
+        if self.inject_context:
+            payload["inject_context"] = self.inject_context
+        return payload
+
+
+@dataclass(slots=True)
 class TurnResult:
     run_id: str
     status: str = "cancelled"
     text: str = ""
     thinking: str = ""
+    structured_output: Any = None
     error: str = ""
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    cost_usd: float = 0.0
+    turns: int = 0
     duration_ms: int = 0
     events: list[RunEvent] = field(default_factory=list)
 

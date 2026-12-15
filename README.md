@@ -12,12 +12,12 @@ Thin, MIT-licensed Python SDK (async-first `AsyncProrootsClient` + synchronous `
 
 Requires Python `3.10+`.
 
-Install directly from GitHub (`v0.1.1`):
+Install directly from GitHub (`v0.2.0`):
 
 ```bash
-pip install "git+https://github.com/threatwinds/proroots-sdk-python.git@v0.1.1"
+pip install "git+https://github.com/threatwinds/proroots-sdk-python.git@v0.2.0"
 # or with uv:
-uv pip install "git+https://github.com/threatwinds/proroots-sdk-python.git@v0.1.1"
+uv pip install "git+https://github.com/threatwinds/proroots-sdk-python.git@v0.2.0"
 ```
 
 *(Once published to PyPI: `pip install proroots`.)*
@@ -113,6 +113,7 @@ All examples in `examples/` are syntax-checked in CI across Python 3.10, 3.12, a
 | [04_automations_webhook_sse.py](examples/04_automations_webhook_sse.py) | HMAC-SHA256 webhook trigger (`trigger_automation_webhook`), live SSE stream, and approval gate | `AUTOMATION_ID=my-flow python examples/04_automations_webhook_sse.py` |
 | [05_recall_and_team_channels.py](examples/05_recall_and_team_channels.py) | Cross-session `search_recall`, listing teammates/channels, and posting to a channel | `python examples/05_recall_and_team_channels.py` |
 | [06_sync_client.py](examples/06_sync_client.py) | Synchronous `ProrootsClient` wrapper for simple scripts and cron jobs | `python examples/06_sync_client.py` |
+| [07_structured_hooks_and_spawn.py](examples/07_structured_hooks_and_spawn.py) | `@tool` auto-schema, `dataclass`/Pydantic `output_schema`, `on_pre_tool_use`/`on_post_tool_use` hooks, `max_cost_usd`, and `connect_or_spawn()` | `python examples/07_structured_hooks_and_spawn.py` |
 
 ## API Reference
 
@@ -130,10 +131,12 @@ All examples in `examples/` are syntax-checked in CI across Python 3.10, 3.12, a
 - `upload_attachment(conv_id, filename, data, mime_type="application/octet-stream")` / `send_message(conv_id, agent_id, content, attachment_ids=None)`
 - `list_commands(conversation_id="")` / `run_slash_command(conv_id, name, argument="")`
 
-### Client-Contributed Tools
-- `declare_client_tools(conv_id, tools)` — register JSON-Schema tools for a conversation.
-- `resolve_client_tool(run_id, request_id, output="", error="")` — manual resolution when using `stream_run` directly (`run_turn` handles this automatically).
-- `clear_client_tools(conv_id)` — clean up declared tools when done.
+### Zero-Boilerplate Tools, Structured Outputs, Hooks & Managed Server
+- `@tool` / `tools=[my_fn]` on `run_turn()` — automatically derives JSON Schema from Python type annotations (`str`, `int`, `Literal`, `Optional`, `list`, `dict`, `dataclass`, Pydantic `BaseModel`) and docstrings, auto-declaring and clearing tools around the turn.
+- `output_schema=MyDataclassOrPydanticModel` — enforces JSON Schema output on the server and automatically parses `TurnResult.structured_output` into an instance of your class.
+- `on_pre_tool_use` / `on_post_tool_use` — synchronous hooks returning `HookDecision.allow(...)`, `HookDecision.deny(reason)`, or `HookDecision.modify(updated_input=..., updated_output=..., inject_context=...)`.
+- Inline per-turn overrides on `run_turn()` & `send_message()`: `system_prompt`, `model_ref`, `allowed_tools`, `max_turns`, `max_cost_usd` (with `turn.cost_usd` and `turn.turns` reported on completion).
+- `async with await connect_or_spawn() as client:` — attaches to an already-running `proroots` server or spawns a managed local subprocess on a free loopback port.
 
 ### Runs, Approvals & Streaming
 - `run_turn(conv_id, agent_id, content, *, attachment_ids, tool_handlers, on_approval, on_question, on_event)` — all callbacks accept either plain or `async def` functions.
@@ -155,8 +158,9 @@ All examples in `examples/` are syntax-checked in CI across Python 3.10, 3.12, a
 | `question_request` | Waiting for `answer_question` (`question_id`, `content`, `input`) |
 | `question_answered` | Question resolved (`question_id`) |
 | `client_tool_request` | Waiting for `resolve_client_tool` (`approval_id` = request ID, `tool`, `input`) |
+| `hook_request` | Waiting for `resolve_client_hook` (`hook_id`, `hook_event`: `pre_tool_use` / `post_tool_use`, `tool`, `input`, `output`) |
 | `delegate_started` / `delegate_completed` / `delegate_failed` | Sub-agent delegation lifecycle (`delegation_id`, `agent`) |
-| `run_completed` | Terminal success (`prompt_tokens`, `completion_tokens`, `total_tokens`, `duration_ms`) |
+| `run_completed` | Terminal success (`prompt_tokens`, `completion_tokens`, `total_tokens`, `cost_usd`, `turns`, `structured_output`, `duration_ms`) |
 | `run_failed` | Terminal failure or cancellation (`error`, `duration_ms`) |
 
 ### Automations, Recall & Team Channels
