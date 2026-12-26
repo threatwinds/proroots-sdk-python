@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "proroots"
-version = "0.2.0"
+version = "0.3.0"
 description = "Thin Python SDK for building agentic workflows with Proroots"
 readme = "README.md"
 license = { text = "MIT" }

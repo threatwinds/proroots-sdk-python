@@ -14,6 +14,7 @@ from urllib.parse import quote, urlencode, urlparse, urlunparse
 import httpx
 import websockets
 
+from .spawn import discover_runtime_url
 from .tools import BoundTool, schema_for, tool_from_callable, validate_structured
 from .types import (
     Agent,
@@ -23,14 +24,20 @@ from .types import (
     AutomationRunDetail,
     ClientToolDef,
     Conversation,
+    ConversationMessage,
+    ConversationTabsState,
     HookDecision,
+    Memory,
     ProrootsAPIError,
     ProrootsError,
     ProrootsNotFoundError,
     RunEvent,
     RunRecord,
     ServerConfig,
+    Teammate,
     TurnResult,
+    UserProfile,
+    Workspace,
 )
 
 API_CONTRACT = 1
@@ -91,6 +98,23 @@ async def _maybe_await(val: Any) -> Any:
     return val
 
 
+def _resolve_client_target(
+    base_url: str | None, auth_token: str | None, config_dir: str | None
+) -> tuple[str, str]:
+    resolved_url = (
+        base_url
+        or os.getenv("PROROOTS_URL")
+        or discover_runtime_url(config_dir)
+        or DEFAULT_BASE_URL
+    ).strip().rstrip("/")
+    resolved_token = (
+        auth_token
+        if auth_token is not None
+        else (os.getenv("PROROOTS_AUTH_TOKEN") or os.getenv("PROROOTS_API_KEY") or "")
+    ).strip()
+    return resolved_url, resolved_token
+
+
 class AsyncProrootsClient:
     """Async thin client for a running Proroots server (API contract 1)."""
 
@@ -99,18 +123,12 @@ class AsyncProrootsClient:
         base_url: str | None = None,
         auth_token: str | None = None,
         *,
+        config_dir: str | None = None,
         timeout: float = 30.0,
         upload_timeout: float = 300.0,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
-        resolved_url = (base_url or os.getenv("PROROOTS_URL") or DEFAULT_BASE_URL).strip().rstrip("/")
-        resolved_token = (
-            auth_token
-            if auth_token is not None
-            else (os.getenv("PROROOTS_AUTH_TOKEN") or os.getenv("PROROOTS_API_KEY") or "")
-        ).strip()
-        self.base_url = resolved_url
-        self.auth_token = resolved_token
+        self.base_url, self.auth_token = _resolve_client_target(base_url, auth_token, config_dir)
         self.timeout = timeout
         self.upload_timeout = upload_timeout
         self._owns_client = http_client is None
@@ -282,6 +300,75 @@ class AsyncProrootsClient:
         seg = _escape_segment(conversation_id)
         await self._request(
             "PATCH", f"/api/conversations/{seg}/run-mode", json_body={"run_mode": run_mode}
+        )
+
+    async def set_conversation_workspace(self, conversation_id: str, workspace_id: str) -> None:
+        """Bind a conversation to a workspace ID (or ``''`` to unbind)."""
+        seg = _escape_segment(conversation_id)
+        await self._request(
+            "PATCH", f"/api/conversations/{seg}/workspace", json_body={"workspace_id": workspace_id}
+        )
+
+    async def set_conversation_model(self, conversation_id: str, model_ref: str) -> None:
+        """Arm (or clear with ``''``) the model selected on a conversation."""
+        seg = _escape_segment(conversation_id)
+        await self._request(
+            "PATCH", f"/api/conversations/{seg}/model", json_body={"model_ref": model_ref}
+        )
+
+    async def set_conversation_agent(self, conversation_id: str, agent_id: str) -> None:
+        """Select an agent for a conversation via ``PATCH /api/conversations/{id}/agent``."""
+        seg = _escape_segment(conversation_id)
+        await self._request(
+            "PATCH", f"/api/conversations/{seg}/agent", json_body={"agent_id": agent_id}
+        )
+
+    async def list_conversation_messages(
+        self, conversation_id: str, *, limit: int = 0, before_id: int = 0
+    ) -> dict[str, Any]:
+        """Fetch paginated messages via ``GET /api/conversations/{id}/messages``."""
+        seg = _escape_segment(conversation_id)
+        params: dict[str, Any] = {}
+        if limit > 0:
+            params["limit"] = limit
+        if before_id > 0:
+            params["before_id"] = before_id
+        qs = f"?{urlencode(params)}" if params else ""
+        data = await self._request("GET", f"/api/conversations/{seg}/messages{qs}") or {}
+        return {
+            "messages": [ConversationMessage.from_dict(m) for m in (data.get("messages") or [])],
+            "has_more": bool(data.get("has_more") or False),
+            "total_messages": int(data.get("total_messages") or 0),
+        }
+
+    async def get_conversation_tabs(self, conversation_id: str) -> ConversationTabsState:
+        """Inspect Stateful Workspace tabs and context mode via ``GET /api/conversations/{id}/tabs``."""
+        seg = _escape_segment(conversation_id)
+        data = await self._request("GET", f"/api/conversations/{seg}/tabs") or {}
+        return ConversationTabsState.from_dict(data)
+
+    async def get_conversation_tab_content(self, conversation_id: str, tab_id: str) -> dict[str, Any]:
+        """Read one Stateful Workspace tab's live viewport via ``GET /api/conversations/{id}/tabs/content``."""
+        seg = _escape_segment(conversation_id)
+        if not tab_id.strip():
+            raise ValueError("tab_id is required")
+        qs = urlencode({"tab_id": tab_id})
+        return await self._request("GET", f"/api/conversations/{seg}/tabs/content?{qs}") or {}
+
+    async def update_conversation_tabs(
+        self, conversation_id: str, payload: dict[str, Any]
+    ) -> ConversationTabsState:
+        """Execute a Stateful Workspace tab action via ``POST /api/conversations/{id}/tabs``."""
+        seg = _escape_segment(conversation_id)
+        data = await self._request("POST", f"/api/conversations/{seg}/tabs", json_body=payload) or {}
+        return ConversationTabsState.from_dict(data)
+
+    async def set_conversation_context_mode(
+        self, conversation_id: str, context_mode: str
+    ) -> ConversationTabsState:
+        """Set per-conversation context mode (``''``, ``'classic'``, or ``'stateful'``)."""
+        return await self.update_conversation_tabs(
+            conversation_id, {"action": "set_mode", "context_mode": context_mode}
         )
 
     async def compact_conversation(self, conversation_id: str) -> dict[str, Any]:
@@ -745,24 +832,518 @@ class AsyncProrootsClient:
             "POST", f"/api/team/channels/{seg}/messages", json_body={"content": content}
         )
 
+    # --- Workspaces ---
+
+    async def list_workspaces(self) -> list[Workspace]:
+        data = await self._request("GET", "/api/workspaces") or []
+        return [Workspace.from_dict(w) for w in data]
+
+    async def get_workspace(self, workspace_id: str) -> Workspace:
+        seg = _escape_segment(workspace_id)
+        return Workspace.from_dict(await self._request("GET", f"/api/workspaces/{seg}"))
+
+    async def create_workspace(
+        self,
+        name: str,
+        path: str,
+        *,
+        sandbox: bool | None = None,
+        sandbox_image: str | None = None,
+        sandbox_setup: str | None = None,
+    ) -> Workspace:
+        body: dict[str, Any] = {"name": name, "path": path}
+        if sandbox is not None:
+            body["sandbox"] = sandbox
+        if sandbox_image is not None:
+            body["sandbox_image"] = sandbox_image
+        if sandbox_setup is not None:
+            body["sandbox_setup"] = sandbox_setup
+        return Workspace.from_dict(await self._request("POST", "/api/workspaces", json_body=body))
+
+    async def update_workspace(self, workspace_id: str, patch: dict[str, Any]) -> Workspace:
+        seg = _escape_segment(workspace_id)
+        return Workspace.from_dict(await self._request("PATCH", f"/api/workspaces/{seg}", json_body=patch))
+
+    async def delete_workspace(self, workspace_id: str) -> None:
+        seg = _escape_segment(workspace_id)
+        await self._request("DELETE", f"/api/workspaces/{seg}")
+
+    # --- Team, Multi-Project Crew, Channels, Work Orders & Peer Activity ---
+
+    async def hire_teammate(
+        self,
+        name: str,
+        *,
+        agent_id: str = "",
+        category_id: str = "",
+        template_member: str = "",
+        model_ref: str = "",
+        workspace_id: str = "",
+        structure_access: str = "",
+        reports_to: str = "",
+        tier: str = "",
+        role: str = "",
+        department: str = "",
+        can_notify_human: str = "",
+    ) -> Teammate:
+        body: dict[str, Any] = {"name": name}
+        for k, v in (
+            ("agent_id", agent_id),
+            ("category_id", category_id),
+            ("template_member", template_member),
+            ("model_ref", model_ref),
+            ("workspace_id", workspace_id),
+            ("structure_access", structure_access),
+            ("reports_to", reports_to),
+            ("tier", tier),
+            ("role", role),
+            ("department", department),
+            ("can_notify_human", can_notify_human),
+        ):
+            if v:
+                body[k] = v
+        return Teammate.from_dict(await self._request("POST", "/api/team/teammates", json_body=body))
+
+    async def clone_teammate(
+        self,
+        teammate_id: str,
+        name: str,
+        *,
+        workspace_id: str | None = None,
+        role: str | None = None,
+    ) -> Teammate:
+        seg = _escape_segment(teammate_id)
+        body: dict[str, Any] = {"name": name}
+        if workspace_id is not None:
+            body["workspace_id"] = workspace_id
+        if role is not None:
+            body["role"] = role
+        return Teammate.from_dict(
+            await self._request("POST", f"/api/team/teammates/{seg}/clone", json_body=body)
+        )
+
+    async def get_teammate(self, teammate_id: str) -> Teammate:
+        seg = _escape_segment(teammate_id)
+        return Teammate.from_dict(await self._request("GET", f"/api/team/teammates/{seg}"))
+
+    async def update_teammate(self, teammate_id: str, patch: dict[str, Any]) -> Teammate:
+        seg = _escape_segment(teammate_id)
+        return Teammate.from_dict(await self._request("PUT", f"/api/team/teammates/{seg}", json_body=patch))
+
+    async def delete_teammate(self, teammate_id: str) -> None:
+        seg = _escape_segment(teammate_id)
+        await self._request("DELETE", f"/api/team/teammates/{seg}")
+
+    async def create_channel(
+        self, name: str, description: str, *, workspace_id: str = ""
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"name": name, "description": description}
+        if workspace_id:
+            body["workspace_id"] = workspace_id
+        return await self._request("POST", "/api/team/channels", json_body=body)
+
+    async def get_channel(self, channel_id: str) -> dict[str, Any]:
+        seg = _escape_segment(channel_id)
+        return await self._request("GET", f"/api/team/channels/{seg}")
+
+    async def list_channel_messages(
+        self, channel_id: str, *, limit: int = 0, before_id: int = 0
+    ) -> list[ConversationMessage]:
+        seg = _escape_segment(channel_id)
+        params: dict[str, Any] = {}
+        if limit > 0:
+            params["limit"] = limit
+        if before_id > 0:
+            params["before_id"] = before_id
+        qs = f"?{urlencode(params)}" if params else ""
+        data = await self._request("GET", f"/api/team/channels/{seg}/messages{qs}")
+        if isinstance(data, dict) and isinstance(data.get("messages"), list):
+            return [ConversationMessage.from_dict(m) for m in data["messages"]]
+        if isinstance(data, list):
+            return [ConversationMessage.from_dict(m) for m in data]
+        return []
+
+    async def set_channel_workspace(self, channel_id: str, workspace_id: str) -> dict[str, Any]:
+        seg = _escape_segment(channel_id)
+        return await self._request(
+            "PUT", f"/api/team/channels/{seg}/workspace", json_body={"workspace_id": workspace_id}
+        )
+
+    async def add_channel_member(self, channel_id: str, teammate_id: str, *, role: str = "") -> None:
+        seg = _escape_segment(channel_id)
+        body: dict[str, str] = {"kind": "teammate", "ref_id": teammate_id}
+        if role:
+            body["role"] = role
+        await self._request("POST", f"/api/team/channels/{seg}/members", json_body=body)
+
+    async def remove_channel_member(self, channel_id: str, teammate_id: str) -> None:
+        c_seg = _escape_segment(channel_id)
+        t_seg = _escape_segment(teammate_id)
+        await self._request("DELETE", f"/api/team/channels/{c_seg}/members/teammate/{t_seg}")
+
+    async def delete_channel(self, channel_id: str) -> None:
+        seg = _escape_segment(channel_id)
+        await self._request("DELETE", f"/api/team/channels/{seg}")
+
+    async def list_work_orders(
+        self, *, status: str = "", teammate_id: str = "", batch_id: str = ""
+    ) -> list[dict[str, Any]]:
+        params = {k: v for k, v in (("status", status), ("teammate_id", teammate_id), ("batch_id", batch_id)) if v}
+        qs = f"?{urlencode(params)}" if params else ""
+        data = await self._request("GET", f"/api/team/work-orders{qs}") or {}
+        return list(data.get("work_orders") or [])
+
+    async def list_peer_threads(self) -> list[dict[str, Any]]:
+        data = await self._request("GET", "/api/team/peer-threads") or {}
+        return list(data.get("peer_threads") or [])
+
+    async def get_peer_thread_messages(self, thread_id: str, *, limit: int = 0) -> dict[str, Any]:
+        seg = _escape_segment(thread_id)
+        qs = f"?{urlencode({'limit': limit})}" if limit > 0 else ""
+        return await self._request("GET", f"/api/team/peer-threads/{seg}/messages{qs}") or {}
+
+    async def get_crew_catalog(self) -> list[dict[str, Any]]:
+        return await self._request("GET", "/api/admin/crew") or []
+
+    async def provision_crew(
+        self,
+        categories: Sequence[str],
+        *,
+        teammates: Sequence[str] | None = None,
+        model_ref: str = "",
+        workspace_id: str = "",
+        name_suffix: str = "",
+        skip_always_general: bool = False,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"categories": list(categories)}
+        if teammates is not None:
+            body["teammates"] = list(teammates)
+        if model_ref:
+            body["model_ref"] = model_ref
+        if workspace_id:
+            body["workspace_id"] = workspace_id
+        if name_suffix:
+            body["name_suffix"] = name_suffix
+        if skip_always_general:
+            body["skip_always_general"] = True
+        return await self._request("POST", "/api/admin/crew/provision", json_body=body) or {}
+
+    async def hire_crew_teammate(
+        self,
+        template_name: str,
+        *,
+        model_ref: str = "",
+        workspace_id: str = "",
+        name_suffix: str = "",
+        custom_name: str = "",
+    ) -> dict[str, Any]:
+        seg = _escape_segment(template_name)
+        body = {
+            k: v
+            for k, v in (
+                ("model_ref", model_ref),
+                ("workspace_id", workspace_id),
+                ("name_suffix", name_suffix),
+                ("custom_name", custom_name),
+            )
+            if v
+        }
+        return await self._request("POST", f"/api/admin/crew/teammates/{seg}/hire", json_body=body) or {}
+
+    # --- Cognitive Memory, User Profile & Hybrid Knowledge Graph ---
+
+    async def get_user_profile(self) -> UserProfile:
+        return UserProfile.from_dict(await self._request("GET", "/api/user-profile") or {})
+
+    async def save_user_profile(self, content: str) -> UserProfile:
+        return UserProfile.from_dict(
+            await self._request("POST", "/api/user-profile", json_body={"content": content}) or {}
+        )
+
+    async def list_memories(self) -> list[Memory]:
+        data = await self._request("GET", "/api/memories") or []
+        return [Memory.from_dict(m) for m in data]
+
+    async def create_memory(self, content: str) -> Memory:
+        return Memory.from_dict(
+            await self._request("POST", "/api/memories", json_body={"content": content}) or {}
+        )
+
+    async def approve_memory(self, memory_id: str) -> Memory:
+        seg = _escape_segment(memory_id)
+        return Memory.from_dict(await self._request("POST", f"/api/memories/{seg}/approve") or {})
+
+    async def delete_memory(self, memory_id: str) -> None:
+        seg = _escape_segment(memory_id)
+        await self._request("DELETE", f"/api/memories/{seg}")
+
+    async def list_agent_memories(self, agent_id: str) -> list[Memory]:
+        seg = _escape_segment(agent_id)
+        data = await self._request("GET", f"/api/agents/{seg}/memories") or []
+        return [Memory.from_dict(m) for m in data]
+
+    async def create_agent_memory(self, agent_id: str, content: str) -> Memory:
+        seg = _escape_segment(agent_id)
+        return Memory.from_dict(
+            await self._request("POST", f"/api/agents/{seg}/memories", json_body={"content": content}) or {}
+        )
+
+    async def search_knowledge(
+        self,
+        query: str = "",
+        *,
+        domain: str = "",
+        language: str = "",
+        kind: str = "",
+        tag: str = "",
+        space: str = "",
+        workspace_id: str = "",
+        teammate_id: str = "",
+        agent_id: str = "",
+        verified: bool = False,
+        include_superseded: bool = False,
+        expand_related: bool = False,
+        limit: int = 0,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        for k, v in (
+            ("q", query),
+            ("domain", domain),
+            ("language", language),
+            ("kind", kind),
+            ("tag", tag),
+            ("space", space),
+            ("workspace_id", workspace_id),
+            ("teammate_id", teammate_id),
+            ("agent_id", agent_id),
+        ):
+            if v:
+                params[k] = v
+        if verified:
+            params["verified"] = "true"
+        if include_superseded:
+            params["include_superseded"] = "true"
+        if expand_related:
+            params["expand_related"] = "true"
+        if limit > 0:
+            params["limit"] = limit
+        if offset > 0:
+            params["offset"] = offset
+        qs = f"?{urlencode(params)}" if params else ""
+        return await self._request("GET", f"/api/knowledge{qs}") or {}
+
+    async def get_knowledge_stats(self) -> dict[str, Any]:
+        return await self._request("GET", "/api/knowledge/stats") or {}
+
+    async def get_knowledge(self, entry_id: str) -> dict[str, Any]:
+        seg = _escape_segment(entry_id)
+        return await self._request("GET", f"/api/knowledge/{seg}") or {}
+
+    async def create_knowledge(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._request("POST", "/api/knowledge", json_body=payload) or {}
+
+    async def delete_knowledge(self, entry_id: str) -> None:
+        seg = _escape_segment(entry_id)
+        await self._request("DELETE", f"/api/knowledge/{seg}")
+
+    async def get_knowledge_graph(self, *, space: str = "", limit: int = 0) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if space:
+            params["space"] = space
+        if limit > 0:
+            params["limit"] = limit
+        qs = f"?{urlencode(params)}" if params else ""
+        return await self._request("GET", f"/api/knowledge/graph{qs}") or {}
+
+    # --- Code Audit, Reverse Lab & Traffic Lab ---
+
+    async def start_code_audit(
+        self, workspace_id: str, options: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        seg = _escape_segment(workspace_id)
+        return await self._request("POST", f"/api/workspaces/{seg}/audits", json_body=options or {}) or {}
+
+    async def list_workspace_code_audits(
+        self, workspace_id: str, *, branch: str = "", limit: int = 0
+    ) -> list[dict[str, Any]]:
+        seg = _escape_segment(workspace_id)
+        params: dict[str, Any] = {}
+        if branch:
+            params["branch"] = branch
+        if limit > 0:
+            params["limit"] = limit
+        qs = f"?{urlencode(params)}" if params else ""
+        data = await self._request("GET", f"/api/workspaces/{seg}/audits{qs}") or {}
+        return list(data.get("scans") or [])
+
+    async def list_workspace_code_audit_branches(self, workspace_id: str) -> dict[str, Any]:
+        seg = _escape_segment(workspace_id)
+        return await self._request("GET", f"/api/workspaces/{seg}/audits/branches") or {}
+
+    async def list_code_audits(
+        self, *, workspace_id: str = "", branch: str = "", limit: int = 0
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {}
+        if workspace_id:
+            params["workspace_id"] = workspace_id
+        if branch:
+            params["branch"] = branch
+        if limit > 0:
+            params["limit"] = limit
+        qs = f"?{urlencode(params)}" if params else ""
+        data = await self._request("GET", f"/api/audits{qs}") or {}
+        return list(data.get("scans") or [])
+
+    async def get_code_audit(self, scan_id: str) -> dict[str, Any]:
+        seg = _escape_segment(scan_id)
+        return await self._request("GET", f"/api/audits/{seg}") or {}
+
+    async def cancel_code_audit(self, scan_id: str) -> dict[str, Any]:
+        seg = _escape_segment(scan_id)
+        return await self._request("POST", f"/api/audits/{seg}/cancel") or {}
+
+    async def list_code_audit_findings(
+        self, scan_id: str, **filters: Any
+    ) -> dict[str, Any]:
+        seg = _escape_segment(scan_id)
+        params: dict[str, Any] = {}
+        for k, v in filters.items():
+            if v is None or v == "" or v is False:
+                continue
+            params[k] = "true" if v is True else v
+        qs = f"?{urlencode(params)}" if params else ""
+        return await self._request("GET", f"/api/audits/{seg}/findings{qs}") or {}
+
+    async def triage_code_audit_finding(
+        self, scan_id: str, finding_id: str, triage_status: str, *, note: str = ""
+    ) -> dict[str, Any]:
+        s_seg = _escape_segment(scan_id)
+        f_seg = _escape_segment(finding_id)
+        return await self._request(
+            "PATCH",
+            f"/api/audits/{s_seg}/findings/{f_seg}",
+            json_body={"triage_status": triage_status, "note": note},
+        ) or {}
+
+    async def remediate_code_audit_findings(
+        self, scan_id: str, options: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        seg = _escape_segment(scan_id)
+        return await self._request("POST", f"/api/audits/{seg}/remediate", json_body=options or {}) or {}
+
+    async def list_specimens(
+        self, *, workspace_id: str = "", conversation_id: str = "", limit: int = 0
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {}
+        if workspace_id:
+            params["workspace_id"] = workspace_id
+        if conversation_id:
+            params["conversation_id"] = conversation_id
+        if limit > 0:
+            params["limit"] = limit
+        qs = f"?{urlencode(params)}" if params else ""
+        data = await self._request("GET", f"/api/relab/specimens{qs}") or {}
+        return list(data.get("specimens") or [])
+
+    async def ingest_specimen(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._request("POST", "/api/relab/specimens", json_body=payload) or {}
+
+    async def get_specimen(self, specimen_id: str) -> dict[str, Any]:
+        seg = _escape_segment(specimen_id)
+        return await self._request("GET", f"/api/relab/specimens/{seg}") or {}
+
+    async def delete_specimen(self, specimen_id: str) -> None:
+        seg = _escape_segment(specimen_id)
+        await self._request("DELETE", f"/api/relab/specimens/{seg}")
+
+    async def start_specimen_scan(
+        self, specimen_id: str, options: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        seg = _escape_segment(specimen_id)
+        return await self._request("POST", f"/api/relab/specimens/{seg}/scans", json_body=options or {}) or {}
+
+    async def get_specimen_scan(self, scan_id: str) -> dict[str, Any]:
+        seg = _escape_segment(scan_id)
+        return await self._request("GET", f"/api/relab/scans/{seg}") or {}
+
+    async def get_proxy_status(self) -> dict[str, Any]:
+        return await self._request("GET", "/api/proxy/status") or {}
+
+    async def update_proxy_config(self, config: dict[str, Any]) -> dict[str, Any]:
+        return await self._request("PUT", "/api/proxy/config", json_body=config) or {}
+
+    async def list_proxy_exchanges(self, **filters: Any) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        for k, v in filters.items():
+            if v is None or v == "" or v is False:
+                continue
+            params[k] = "true" if v is True else v
+        qs = f"?{urlencode(params)}" if params else ""
+        return await self._request("GET", f"/api/proxy/exchanges{qs}") or {}
+
+    async def get_proxy_exchange(self, exchange_id: str) -> dict[str, Any]:
+        seg = _escape_segment(exchange_id)
+        return await self._request("GET", f"/api/proxy/exchanges/{seg}") or {}
+
+    async def list_proxy_rules(self, *, session_id: str = "") -> dict[str, Any]:
+        qs = f"?{urlencode({'session_id': session_id})}" if session_id else ""
+        return await self._request("GET", f"/api/proxy/rules{qs}") or {}
+
+    async def create_proxy_rule(self, rule: dict[str, Any]) -> dict[str, Any]:
+        return await self._request("POST", "/api/proxy/rules", json_body=rule) or {}
+
+    async def update_proxy_rule(self, rule_id: str, rule: dict[str, Any]) -> dict[str, Any]:
+        seg = _escape_segment(rule_id)
+        return await self._request("PUT", f"/api/proxy/rules/{seg}", json_body=rule) or {}
+
+    async def delete_proxy_rule(self, rule_id: str) -> None:
+        seg = _escape_segment(rule_id)
+        await self._request("DELETE", f"/api/proxy/rules/{seg}")
+
+    async def list_proxy_intercepts(self) -> dict[str, Any]:
+        return await self._request("GET", "/api/proxy/intercepts") or {}
+
+    async def decide_proxy_intercept(self, hold_id: str, decision: dict[str, Any]) -> dict[str, Any]:
+        seg = _escape_segment(hold_id)
+        return await self._request("POST", f"/api/proxy/intercepts/{seg}/decide", json_body=decision) or {}
+
+    async def replay_proxy_request(self, request_payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._request("POST", "/api/proxy/replay", json_body=request_payload) or {}
+
+    async def run_proxy_param_study(self, study_payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._request("POST", "/api/proxy/studies", json_body=study_payload) or {}
+
 
 class ProrootsClient:
-    """Synchronous convenience wrapper around AsyncProrootsClient for scripts."""
+    """Synchronous convenience wrapper around :class:`AsyncProrootsClient` for scripts."""
 
     def __init__(
         self,
         base_url: str | None = None,
         auth_token: str | None = None,
         *,
+        config_dir: str | None = None,
         timeout: float = 30.0,
         upload_timeout: float = 300.0,
     ) -> None:
+        self.base_url, self.auth_token = _resolve_client_target(base_url, auth_token, config_dir)
         self._kwargs: dict[str, Any] = {
-            "base_url": base_url,
-            "auth_token": auth_token,
+            "base_url": self.base_url,
+            "auth_token": self.auth_token,
+            "config_dir": config_dir,
             "timeout": timeout,
             "upload_timeout": upload_timeout,
         }
+
+    def close(self) -> None:
+        """No-op for compatibility with ``with ProrootsClient() as client:``."""
+
+    def __enter__(self) -> ProrootsClient:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
 
     def _run(self, fn: Callable[[AsyncProrootsClient], Awaitable[Any]]) -> Any:
         async def _runner() -> Any:
@@ -770,6 +1351,16 @@ class ProrootsClient:
                 return await fn(client)
 
         return asyncio.run(_runner())
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(AsyncProrootsClient, name, None)
+        if attr is None or name.startswith("_") or not inspect.iscoroutinefunction(attr):
+            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+        def _sync_method(*args: Any, **kwargs: Any) -> Any:
+            return self._run(lambda c: getattr(c, name)(*args, **kwargs))
+
+        return _sync_method
 
     def check_contract(self) -> ServerConfig:
         return self._run(lambda c: c.check_contract())

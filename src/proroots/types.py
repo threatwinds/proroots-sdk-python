@@ -3,6 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+AGENT_GENERAL = "crew-general"
+AGENT_PLAN = "plan"
+AGENT_EXPLORE = "explore"
+
 
 class ProrootsError(Exception):
     """Base error for Proroots SDK failures."""
@@ -29,9 +33,14 @@ class ServerConfig:
     version: str = ""
     api_contract: int = 0
     default_agent: str = ""
+    default_model: str = ""
+    needs_setup: bool = False
+    crew_done: bool = False
     channel: str = ""
     update_available: bool = False
     latest_version: str = ""
+    browser_engine: str = ""
+    browser_profile_mode: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ServerConfig:
@@ -39,9 +48,14 @@ class ServerConfig:
             version=str(data.get("version") or ""),
             api_contract=int(data.get("api_contract") or 0),
             default_agent=str(data.get("default_agent") or ""),
+            default_model=str(data.get("default_model") or ""),
+            needs_setup=bool(data.get("needs_setup") or False),
+            crew_done=bool(data.get("crew_done") or False),
             channel=str(data.get("channel") or ""),
             update_available=bool(data.get("update_available") or False),
             latest_version=str(data.get("latest_version") or ""),
+            browser_engine=str(data.get("browser_engine") or ""),
+            browser_profile_mode=str(data.get("browser_profile_mode") or ""),
         )
 
 
@@ -92,29 +106,103 @@ class Conversation:
     id: str
     title: str = ""
     cwd: str = ""
+    workspace_id: str = ""
+    ephemeral_workspace: str = ""
     kind: str = ""
     fork_of: str = ""
+    agent_id: str = ""
+    model_ref: str = ""
+    context_mode: str = ""
     tool_mode: str = ""
     reasoning_effort: str = ""
     run_mode: str = ""
+    archived: bool = False
+    bookmarked: bool = False
+    tags: list[str] = field(default_factory=list)
     created_at: str = ""
     updated_at: str = ""
     messages: list[ConversationMessage] = field(default_factory=list)
+    has_more_messages: bool = False
+    total_messages: int = 0
+    active_run: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Conversation:
+        active_raw = data.get("active_run")
         return cls(
             id=str(data.get("id") or ""),
             title=str(data.get("title") or ""),
             cwd=str(data.get("cwd") or ""),
+            workspace_id=str(data.get("workspace_id") or ""),
+            ephemeral_workspace=str(data.get("ephemeral_workspace") or ""),
             kind=str(data.get("kind") or ""),
             fork_of=str(data.get("fork_of") or ""),
+            agent_id=str(data.get("agent_id") or ""),
+            model_ref=str(data.get("model_ref") or ""),
+            context_mode=str(data.get("context_mode") or ""),
             tool_mode=str(data.get("tool_mode") or ""),
             reasoning_effort=str(data.get("reasoning_effort") or ""),
             run_mode=str(data.get("run_mode") or ""),
+            archived=bool(data.get("archived") or False),
+            bookmarked=bool(data.get("bookmarked") or False),
+            tags=list(data.get("tags") or []),
             created_at=str(data.get("created_at") or ""),
             updated_at=str(data.get("updated_at") or ""),
             messages=[ConversationMessage.from_dict(m) for m in (data.get("messages") or [])],
+            has_more_messages=bool(data.get("has_more_messages") or False),
+            total_messages=int(data.get("total_messages") or 0),
+            active_run=dict(active_raw) if isinstance(active_raw, dict) else None,
+        )
+
+
+@dataclass(slots=True)
+class TabDescriptor:
+    tab_id: str
+    kind: str = ""
+    title: str = ""
+    path: str = ""
+    url: str = ""
+    offset_line: int = 0
+    limit_lines: int = 0
+    total_lines: int = 0
+    pinned: bool = False
+    updated_at: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TabDescriptor:
+        return cls(
+            tab_id=str(data.get("tab_id") or ""),
+            kind=str(data.get("kind") or ""),
+            title=str(data.get("title") or ""),
+            path=str(data.get("path") or ""),
+            url=str(data.get("url") or ""),
+            offset_line=int(data.get("offset_line") or 0),
+            limit_lines=int(data.get("limit_lines") or 0),
+            total_lines=int(data.get("total_lines") or 0),
+            pinned=bool(data.get("pinned") or False),
+            updated_at=str(data.get("updated_at") or ""),
+        )
+
+
+@dataclass(slots=True)
+class ConversationTabsState:
+    enabled: bool = False
+    context_mode: str = ""
+    effective_mode: str = ""
+    tabs: list[TabDescriptor] = field(default_factory=list)
+    estimated_tokens: int = 0
+    limits: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ConversationTabsState:
+        limits_raw = data.get("limits")
+        return cls(
+            enabled=bool(data.get("enabled") or False),
+            context_mode=str(data.get("context_mode") or ""),
+            effective_mode=str(data.get("effective_mode") or ""),
+            tabs=[TabDescriptor.from_dict(t) for t in (data.get("tabs") or [])],
+            estimated_tokens=int(data.get("estimated_tokens") or 0),
+            limits=dict(limits_raw) if isinstance(limits_raw, dict) else {},
         )
 
 
@@ -135,6 +223,7 @@ class ClientToolDef:
 @dataclass(slots=True)
 class RunEvent:
     type: str
+    sequence: int = 0
     run_id: str = ""
     agent: str = ""
     delegation_id: str = ""
@@ -155,6 +244,7 @@ class RunEvent:
     cost_usd: float = 0.0
     turns: int = 0
     structured_output: Any = None
+    receipt: str = ""
     error: str = ""
     duration_ms: int = 0
 
@@ -162,6 +252,7 @@ class RunEvent:
     def from_dict(cls, data: dict[str, Any]) -> RunEvent:
         return cls(
             type=str(data.get("type") or ""),
+            sequence=int(data.get("sequence") or 0),
             run_id=str(data.get("run_id") or ""),
             agent=str(data.get("agent") or ""),
             delegation_id=str(data.get("delegation_id") or ""),
@@ -182,6 +273,7 @@ class RunEvent:
             cost_usd=float(data.get("cost_usd") or 0.0),
             turns=int(data.get("turns") or 0),
             structured_output=data.get("structured_output"),
+            receipt=str(data.get("receipt") or ""),
             error=str(data.get("error") or ""),
             duration_ms=int(data.get("duration_ms") or 0),
         )
@@ -337,4 +429,110 @@ class AutomationEvent:
             steps=list(data.get("steps") or []),
             step_id=str(data.get("step_id") or ""),
             status=str(data.get("status") or ""),
+        )
+
+
+@dataclass(slots=True)
+class Workspace:
+    id: str
+    name: str = ""
+    path: str = ""
+    sandbox: bool = False
+    sandbox_image: str = ""
+    sandbox_setup: str = ""
+    conversation_count: int = 0
+    is_repo: bool = False
+    created_at: str = ""
+    updated_at: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Workspace:
+        return cls(
+            id=str(data.get("id") or ""),
+            name=str(data.get("name") or ""),
+            path=str(data.get("path") or ""),
+            sandbox=bool(data.get("sandbox") or False),
+            sandbox_image=str(data.get("sandbox_image") or ""),
+            sandbox_setup=str(data.get("sandbox_setup") or ""),
+            conversation_count=int(data.get("conversation_count") or 0),
+            is_repo=bool(data.get("is_repo") or False),
+            created_at=str(data.get("created_at") or ""),
+            updated_at=str(data.get("updated_at") or ""),
+        )
+
+
+@dataclass(slots=True)
+class Teammate:
+    id: str
+    name: str = ""
+    agent_id: str = ""
+    workspace_id: str = ""
+    home_conversation_id: str = ""
+    paused: bool = False
+    structure_access: str = ""
+    instructions: str = ""
+    skills: list[str] = field(default_factory=list)
+    reports_to: str = ""
+    tier: str = ""
+    role: str = ""
+    department: str = ""
+    can_notify_human: str = ""
+    schedules: list[dict[str, Any]] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Teammate:
+        return cls(
+            id=str(data.get("id") or ""),
+            name=str(data.get("name") or ""),
+            agent_id=str(data.get("agent_id") or ""),
+            workspace_id=str(data.get("workspace_id") or ""),
+            home_conversation_id=str(data.get("home_conversation_id") or ""),
+            paused=bool(data.get("paused") or False),
+            structure_access=str(data.get("structure_access") or ""),
+            instructions=str(data.get("instructions") or ""),
+            skills=list(data.get("skills") or []),
+            reports_to=str(data.get("reports_to") or ""),
+            tier=str(data.get("tier") or ""),
+            role=str(data.get("role") or ""),
+            department=str(data.get("department") or ""),
+            can_notify_human=str(data.get("can_notify_human") or ""),
+            schedules=list(data.get("schedules") or []),
+        )
+
+
+@dataclass(slots=True)
+class Memory:
+    id: str
+    content: str = ""
+    agent_id: str = ""
+    status: str = ""
+    source: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Memory:
+        return cls(
+            id=str(data.get("id") or ""),
+            content=str(data.get("content") or ""),
+            agent_id=str(data.get("agent_id") or ""),
+            status=str(data.get("status") or ""),
+            source=str(data.get("source") or ""),
+            created_at=str(data.get("created_at") or ""),
+            updated_at=str(data.get("updated_at") or ""),
+        )
+
+
+@dataclass(slots=True)
+class UserProfile:
+    content: str = ""
+    draft_content: str = ""
+    updated_at: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> UserProfile:
+        return cls(
+            content=str(data.get("content") or ""),
+            draft_content=str(data.get("draft_content") or ""),
+            updated_at=str(data.get("updated_at") or ""),
         )

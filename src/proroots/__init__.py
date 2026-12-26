@@ -1,9 +1,12 @@
 """Thin Python SDK for Proroots agentic workflows."""
 
 from .client import API_CONTRACT, DEFAULT_BASE_URL, AsyncProrootsClient, ProrootsClient
-from .spawn import ManagedAsyncProrootsClient, connect_or_spawn
+from .spawn import ManagedAsyncProrootsClient, connect_or_spawn, discover_runtime_url
 from .tools import BoundTool, schema_for, tool, tool_from_callable
 from .types import (
+    AGENT_EXPLORE,
+    AGENT_GENERAL,
+    AGENT_PLAN,
     Agent,
     ApprovalDecision,
     AutomationEvent,
@@ -12,17 +15,26 @@ from .types import (
     ClientToolDef,
     Conversation,
     ConversationMessage,
+    ConversationTabsState,
     HookDecision,
+    Memory,
     ProrootsAPIError,
     ProrootsError,
     ProrootsNotFoundError,
     RunEvent,
     RunRecord,
     ServerConfig,
+    TabDescriptor,
+    Teammate,
     TurnResult,
+    UserProfile,
+    Workspace,
 )
 
 __all__ = [
+    "AGENT_EXPLORE",
+    "AGENT_GENERAL",
+    "AGENT_PLAN",
     "API_CONTRACT",
     "DEFAULT_BASE_URL",
     "Agent",
@@ -35,8 +47,10 @@ __all__ = [
     "ClientToolDef",
     "Conversation",
     "ConversationMessage",
+    "ConversationTabsState",
     "HookDecision",
     "ManagedAsyncProrootsClient",
+    "Memory",
     "ProrootsAPIError",
     "ProrootsClient",
     "ProrootsError",
@@ -44,8 +58,13 @@ __all__ = [
     "RunEvent",
     "RunRecord",
     "ServerConfig",
+    "TabDescriptor",
+    "Teammate",
     "TurnResult",
+    "UserProfile",
+    "Workspace",
     "connect_or_spawn",
+    "discover_runtime_url",
     "schema_for",
     "tool",
     "tool_from_callable",
